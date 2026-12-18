@@ -74,7 +74,17 @@ Low-RAM OpenWrt routers (such as Xiaomi AX3000T, Qihoo 360T7, Redmi AX6000) suff
 
 ## Quick Start (OpenWrt)
 
-### 1. Build Static Binary
+### Prebuilt Releases (Recommended)
+
+Tagged releases (`v*`) automatically publish static musl OpenWrt bundles with `.github/workflows/release.yml` on [GitHub Releases](https://github.com/unikgyd/mini-vless/releases) for:
+- `aarch64` (`aarch64-unknown-linux-musl` — Xiaomi AX3000T, Redmi AX6000, Qihoo 360T7, RPi 4/5, etc.)
+- `x86_64` (`x86_64-unknown-linux-musl` — x86_64 soft routers / VMs)
+- `armv7hf` (`armv7-unknown-linux-musleabihf`) & `armv7sf` (`armv7-unknown-linux-musleabi`)
+- `riscv64` (`riscv64gc-unknown-linux-musl`)
+
+Download the matching `mini-vless-v*-<arch>-musl.tar.gz`, upload to `/tmp/` on OpenWrt (`scp -O`), extract, and run `sh ./install.sh`.
+
+### 1. Build Static Binary (From Source)
 
 Requires Rust (`rustup target add aarch64-unknown-linux-musl` for ARM64 routers, or `x86_64-unknown-linux-musl` for x86_64):
 

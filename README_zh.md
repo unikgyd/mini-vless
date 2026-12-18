@@ -74,7 +74,17 @@
 
 ## 快速上手
 
-### 1. 编译静态二进制
+### 预编译 Release 下载（推荐）
+
+打 `v*` 标签后由 GitHub Actions 自动编译并发布多架构静态 musl 安装包至 [GitHub Releases](https://github.com/unikgyd/mini-vless/releases)，当前涵盖：
+- `aarch64`（`aarch64-unknown-linux-musl` — 小米 AX3000T、红米 AX6000、奇虎 360T7、树莓派 4/5 等）
+- `x86_64`（`x86_64-unknown-linux-musl` — x86_64 软路由 / 虚拟机）
+- `armv7hf`（`armv7-unknown-linux-musleabihf`）与 `armv7sf`（`armv7-unknown-linux-musleabi`）
+- `riscv64`（`riscv64gc-unknown-linux-musl`）
+
+下载对应架构的 `mini-vless-v*-<arch>-musl.tar.gz`，上传至路由器 `/tmp/`（Dropbear 用 `scp -O`）解压后执行 `sh ./install.sh` 即可。
+
+### 1. 从源码编译静态二进制
 
 需安装 Rust（ARM64 路由器添加 `aarch64-unknown-linux-musl`，x86_64 路由器添加 `x86_64-unknown-linux-musl`）：
 

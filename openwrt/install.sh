@@ -1,12 +1,12 @@
 #!/bin/sh
-# Idempotent installer for mini-vless on Xiaomi AX3000T RD03v2 (OpenWrt aarch64)
+# Idempotent installer for mini-vless on OpenWrt
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 ARCH=$(uname -m)
-if [ "$ARCH" != "aarch64" ]; then
-    echo "Error: expected aarch64 router, detected '$ARCH'" >&2
+if [ -n "${EXPECTED_ARCH:-}" ] && [ "$ARCH" != "$EXPECTED_ARCH" ]; then
+    echo "Error: expected $EXPECTED_ARCH router, detected '$ARCH'" >&2
     exit 1
 fi
 

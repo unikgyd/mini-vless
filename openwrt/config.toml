@@ -1,0 +1,13 @@
+listen = "0.0.0.0:10800"
+udp_listen = "0.0.0.0:10801"
+workers = 0                      # 0 表示自动匹配 CPU 核心数；也可手动指定（如 2）以严控内存
+server = "your.server.ip"
+port = 443
+uuid = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+sni = "www.example.com"          # 服务端 dest 对应的伪装域名
+public_key = "Base64UrlPubKey"   # 服务端 REALITY 公钥
+short_id = "0123456789abcdef"    # 服务端 short_id（可为空）
+encryption = "none"              # 支持 "none" 或 "mlkem768x25519plus..."
+fingerprint = "chrome140"        # 含 X25519MLKEM768
+flow = "xtls-rprx-vision"
+mldsa65_verify = ""              # 可选 REALITY pqv 公钥

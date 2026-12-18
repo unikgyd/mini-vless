@@ -1,0 +1,112 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/mini-vless
+
+START=99
+USE_PROCD=1
+
+EXTRA_COMMANDS="import"
+EXTRA_HELP="	import <vless://...|file|->	Import vless:// REALITY URI, enable autostart, and restart"
+
+CONFIG_FILE="/etc/mini-vless/config.toml"
+
+has_split_dns() {
+    [ "${MINI_VLESS_NO_DNS:-0}" != "1" ] &&
+        [ -x /usr/bin/chinadns-ng ] &&
+        [ -f /usr/share/passwall/rules/chnlist ] &&
+        [ -f /usr/share/passwall/rules/gfwlist ]
+}
+
+enable_dnsmasq_split() {
+    local cur_noresolv cur_server
+    cur_noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv || echo "")
+    cur_server=$(uci -q get dhcp.@dnsmasq[0].server || echo "")
+    if [ "$cur_noresolv" != "1" ] || [ "$cur_server" != "127.0.0.1#5353" ]; then
+        uci set dhcp.@dnsmasq[0].noresolv='1'
+        uci -q delete dhcp.@dnsmasq[0].server || true
+        uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5353'
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+    fi
+}
+
+restore_dnsmasq() {
+    local cur_server
+    cur_server=$(uci -q get dhcp.@dnsmasq[0].server || echo "")
+    if echo "$cur_server" | grep -q '127\.0\.0\.1#5353'; then
+        uci set dhcp.@dnsmasq[0].noresolv='0'
+        uci -q delete dhcp.@dnsmasq[0].server || true
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+    fi
+}
+
+start_service() {
+    if [ ! -f "$CONFIG_FILE" ] || grep -q 'server = "your.server.ip"' "$CONFIG_FILE"; then
+        logger -t mini-vless "config not initialized; run: /etc/init.d/mini-vless import 'vless://...'"
+        return 0
+    fi
+
+    local use_dns=0
+    if has_split_dns; then
+        use_dns=1
+    fi
+
+    if [ "${MINI_VLESS_NO_NFT:-0}" != "1" ]; then
+        if ! HIJACK_DNS="$use_dns" /etc/mini-vless/nft-rules.sh; then
+            logger -t mini-vless "warning: nft-rules.sh failed; daemon starting without nft rules"
+        fi
+    fi
+
+    procd_open_instance main
+    procd_set_param command /usr/bin/mini-vless -c "$CONFIG_FILE"
+    procd_set_param respawn 3600 5 0
+    procd_set_param file "$CONFIG_FILE"
+    procd_set_param limits nofile="65535 65535"
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+
+    if [ "$use_dns" -eq 1 ]; then
+        nft add table ip6 mini_vless6 2>/dev/null || true
+        nft add set ip6 mini_vless6 cn6 "{ type ipv6_addr; flags interval; }" 2>/dev/null || true
+
+        procd_open_instance dns
+        procd_set_param command /usr/bin/chinadns-ng \
+            -b 127.0.0.1 \
+            -l 5353 \
+            -c 223.5.5.5,119.29.29.29 \
+            -t tcp://1.1.1.1#53,tcp://8.8.8.8#53 \
+            -m /usr/share/passwall/rules/chnlist \
+            -g /usr/share/passwall/rules/gfwlist \
+            -4 ip@mini_vless@cn4 \
+            -6 ip6@mini_vless6@cn6 \
+            -N tag:gfw,ip:non_china \
+            --cache 4096 \
+            --cache-stale 3600
+        procd_set_param respawn 3600 5 0
+        procd_set_param stdout 1
+        procd_set_param stderr 1
+        procd_close_instance
+
+        enable_dnsmasq_split
+    fi
+}
+
+stop_service() {
+    restore_dnsmasq
+    nft delete table ip mini_vless 2>/dev/null || true
+    nft delete table ip6 mini_vless6 2>/dev/null || true
+    ip rule del fwmark 1 table 100 2>/dev/null || true
+    ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+}
+
+import() {
+    if [ -z "${1:-}" ]; then
+        echo "Usage: $initscript import <vless://...|file|->" >&2
+        exit 1
+    fi
+
+    /usr/bin/mini-vless --from-uri "$1" -o "$CONFIG_FILE" || exit 1
+    enable
+    restart
+}

@@ -108,19 +108,35 @@ sh ./install.sh
 
 `install.sh` installs the binary & scripts, preserves existing `/etc/mini-vless/config.toml`, migrates legacy `127.0.0.1:` listen addresses to `0.0.0.0:`, and installs the every-3-days CN IP update cron job (`15 4 */3 * * /etc/mini-vless/update-cn.sh --reload`).
 
-### 3. Import Your `vless://` Node
+### 3. Multi-Node Import, Switch & Health Check
 
-For >4 KB post-quantum URIs (`mlkem768x25519plus` + `pqv`), write to a file or pipe via stdin `-` so the terminal does not truncate the line:
+For >4 KB post-quantum URIs (`mlkem768x25519plus` + `pqv`), write to a file or pipe via stdin `-` so the terminal does not truncate the line. One file may contain **multiple `vless://` URIs** (newline-separated or Base64 subscription text):
 
 ```sh
 cat > /tmp/uri.txt <<'EOF'
-vless://...
+vless://...#Node-HK
+vless://...#Node-SG
 EOF
+
+# Append/merge nodes into /etc/mini-vless/nodes.toml (keeps existing nodes)
 /etc/init.d/mini-vless import /tmp/uri.txt
+
+# Append and immediately switch active node to the first newly imported URI
+/etc/init.d/mini-vless import /tmp/uri.txt --use
+
+# Replace (overwrite) the entire node pool
+/etc/init.d/mini-vless import /tmp/uri.txt --replace
 rm -f /tmp/uri.txt
+
+# Manage & probe nodes
+/etc/init.d/mini-vless list              # List nodes (* = active)
+/etc/init.d/mini-vless use 2             # Switch by index or name and restart
+/etc/init.d/mini-vless remove 2          # Remove node from pool
+/etc/init.d/mini-vless check             # Probe active node (handshake, RTT, exit IP/loc/colo)
+/etc/init.d/mini-vless check all         # Probe all nodes concurrently
 ```
 
-This generates `/etc/mini-vless/config.toml`, enables autostart, starts `mini-vless` (and `chinadns-ng` if installed), loads `nftables`, and switches `dnsmasq`.
+`import` syncs the active node to `/etc/mini-vless/config.toml` (keeping daemon memory zero-overhead), enables autostart, starts `mini-vless` (and `chinadns-ng` if installed), loads `nftables`, and switches `dnsmasq`. Existing single-node `/etc/mini-vless/config.toml` files are auto-seeded into `nodes.toml` on first use.
 
 ### 4. One-Click Toggle
 
@@ -156,6 +172,11 @@ mldsa65_verify = ""              # Optional REALITY pqv ML-DSA-65 public key
 
 ```text
 mini-vless [-c <config.toml>]
+mini-vless import <vless://...|file|-> [--replace|-r|--overwrite] [--use|-u] [--name <name>] [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless list [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless use <index|name> [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless remove <index|name> [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless check [index|name|all] [--all|-a] [--timeout <secs>] [--target <ip:port>] [--nodes <nodes.toml>] [-c <config.toml>]
 mini-vless --from-uri <vless://...|file|-> [-o <config.toml|->] [--listen <addr:port>] [--udp-listen <addr:port>] [--workers <n>]
 mini-vless [-h] [-v]
 ```

@@ -4,10 +4,23 @@
 START=99
 USE_PROCD=1
 
-EXTRA_COMMANDS="import"
-EXTRA_HELP="	import <vless://...|file|->	Import vless:// REALITY URI, enable autostart, and restart"
+EXTRA_COMMANDS="import list use remove check"
+EXTRA_HELP="	import <vless://...|file|-> [--replace] [--use]	Import one or more URIs (append by default)
+	list						List managed nodes
+	use <index|name>				Switch active node and restart
+	remove <index|name>				Remove a node from the pool
+	check [index|name|all] [--timeout N]		Test node connectivity and latency"
 
 CONFIG_FILE="/etc/mini-vless/config.toml"
+NODES_FILE="/etc/mini-vless/nodes.toml"
+
+config_hash() {
+    if [ -f "$CONFIG_FILE" ]; then
+        sha256sum "$CONFIG_FILE" 2>/dev/null | awk '{print $1}'
+    else
+        echo "none"
+    fi
+}
 
 has_split_dns() {
     [ "${MINI_VLESS_NO_DNS:-0}" != "1" ] &&
@@ -102,11 +115,49 @@ stop_service() {
 
 import() {
     if [ -z "${1:-}" ]; then
-        echo "Usage: $initscript import <vless://...|file|->" >&2
+        echo "Usage: $initscript import <vless://...|file|-> [--replace] [--use]" >&2
         exit 1
     fi
 
-    /usr/bin/mini-vless --from-uri "$1" -o "$CONFIG_FILE" || exit 1
+    local before after
+    before=$(config_hash)
+    /usr/bin/mini-vless import "$@" -c "$CONFIG_FILE" --nodes "$NODES_FILE" || exit 1
+    after=$(config_hash)
+
+    if [ "$before" != "$after" ] || ! pidof mini-vless >/dev/null 2>&1; then
+        enable
+        restart
+    fi
+}
+
+list() {
+    /usr/bin/mini-vless list "$@" -c "$CONFIG_FILE" --nodes "$NODES_FILE"
+}
+
+use() {
+    if [ -z "${1:-}" ]; then
+        echo "Usage: $initscript use <index|name>" >&2
+        exit 1
+    fi
+    /usr/bin/mini-vless use "$@" -c "$CONFIG_FILE" --nodes "$NODES_FILE" || exit 1
     enable
     restart
+}
+
+remove() {
+    if [ -z "${1:-}" ]; then
+        echo "Usage: $initscript remove <index|name>" >&2
+        exit 1
+    fi
+    local before after
+    before=$(config_hash)
+    /usr/bin/mini-vless remove "$@" -c "$CONFIG_FILE" --nodes "$NODES_FILE" || exit 1
+    after=$(config_hash)
+    if [ "$before" != "$after" ] && pidof mini-vless >/dev/null 2>&1; then
+        restart
+    fi
+}
+
+check() {
+    /usr/bin/mini-vless check "$@" -c "$CONFIG_FILE" --nodes "$NODES_FILE"
 }

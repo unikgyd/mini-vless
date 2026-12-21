@@ -24,16 +24,25 @@ sh ./install.sh
 ```
 `./install.sh` preserves any existing `/etc/mini-vless/config.toml` and schedules an automatic CN IPv4 CIDR update cron job (`15 4 */3 * * /etc/mini-vless/update-cn.sh --reload`).
 
-## 2. Import `vless://` URI and Start Persistent Service
-For URIs >4 KB (e.g. `mlkem768x25519plus` + `pqv`), write to a file or use stdin `-` so the SSH TTY 4096-byte line limit does not truncate the URI:
+## 2. Import `vless://` URIs, Switch & Health Check
+For URIs >4 KB (e.g. `mlkem768x25519plus` + `pqv`), write to a file or use stdin `-` so the SSH TTY 4096-byte line limit does not truncate the URI. Multiple URIs (newline-separated or Base64 subscription) are supported in one import:
 ```sh
 cat > /tmp/uri.txt <<'EOF'
-vless://...
+vless://...#Node-A
+vless://...#Node-B
 EOF
-/etc/init.d/mini-vless import /tmp/uri.txt
+/etc/init.d/mini-vless import /tmp/uri.txt            # append/merge (default)
+/etc/init.d/mini-vless import /tmp/uri.txt --use      # append and switch to first imported
+/etc/init.d/mini-vless import /tmp/uri.txt --replace  # overwrite entire node pool
 rm -f /tmp/uri.txt
+
+/etc/init.d/mini-vless list                           # list nodes (* = active)
+/etc/init.d/mini-vless use 2                          # switch by index or name & restart
+/etc/init.d/mini-vless remove 2                       # remove node
+/etc/init.d/mini-vless check                          # probe active node
+/etc/init.d/mini-vless check all                      # probe all nodes concurrently
 ```
-This generates `/etc/mini-vless/config.toml`, enables `/etc/rc.d/S99mini-vless` autostart, loads `table ip mini_vless` (including Tailscale UDP `41641` P2P bypass) + policy routing (`fwmark 1 -> table 100`), and starts `procd` respawn daemons.
+This keeps `/etc/mini-vless/nodes.toml` and syncs the active node to `/etc/mini-vless/config.toml`, enables `/etc/rc.d/S99mini-vless` autostart, loads `table ip mini_vless` (including Tailscale UDP `41641` P2P bypass) + policy routing (`fwmark 1 -> table 100`), and starts `procd` respawn daemons.
 
 *(If `sni=` was omitted in the URI and the server requires a specific SNI domain, update `sni = "..."` in `/etc/mini-vless/config.toml` and run `/etc/init.d/mini-vless restart`.)*
 

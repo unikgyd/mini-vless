@@ -108,19 +108,35 @@ sh ./install.sh
 
 `install.sh` 会保留已有 `/etc/mini-vless/config.toml`（自动把旧的 `127.0.0.1:` 监听迁移为 `0.0.0.0:`），并自动写入每 3 天更新国内 IP 表的 `cron` 任务（`15 4 */3 * * /etc/mini-vless/update-cn.sh --reload`）。
 
-### 3. 导入 `vless://` 节点并启动
+### 3. 多节点导入、切换与测活
 
-含 `mlkem768x25519plus` + `pqv` 的链接通常超过 4 KB，**务必通过文件或 `-` 导入**，以免被 SSH 终端行缓冲区截断：
+含 `mlkem768x25519plus` + `pqv` 的链接通常超过 4 KB，**务必通过文件或 `-` 导入**，以免被 SSH 终端行缓冲区截断。单个文件支持 **一次放入多条 `vless://` 链接**（换行分隔或 Base64 订阅内容）：
 
 ```sh
 cat > /tmp/uri.txt <<'EOF'
-vless://...
+vless://...#Node-HK
+vless://...#Node-SG
 EOF
+
+# 默认追加/合并到节点池 /etc/mini-vless/nodes.toml（不清空已有节点）
 /etc/init.d/mini-vless import /tmp/uri.txt
+
+# 追加并立即切换到本次导入的第一条节点
+/etc/init.d/mini-vless import /tmp/uri.txt --use
+
+# 覆盖（清空原节点池并重新导入）
+/etc/init.d/mini-vless import /tmp/uri.txt --replace
 rm -f /tmp/uri.txt
+
+# 节点管理与连通性检测
+/etc/init.d/mini-vless list              # 查看所有节点（* 表示当前启用）
+/etc/init.d/mini-vless use 2             # 按编号或名称切换并自动重启
+/etc/init.d/mini-vless remove 2          # 删除指定节点
+/etc/init.d/mini-vless check             # 检测当前节点（握手耗时、总耗时、出口 IP/地区/机房）
+/etc/init.d/mini-vless check all         # 并发检测节点池里全部节点
 ```
 
-该命令会自动生成 `/etc/mini-vless/config.toml`、启用开机自启、启动 `mini-vless`（及 `chinadns-ng`）、加载 `nftables` 规则并切换 `dnsmasq`。
+导入与切换会自动同步当前节点至 `/etc/mini-vless/config.toml`（守护进程本身不增加任何常驻内存开销）、启用开机自启、加载 `nftables` 并联动 `chinadns-ng`。已有单节点 `config.toml` 会在首次执行管理命令时自动迁移进 `nodes.toml`。
 
 ### 4. 一键启停
 
@@ -156,6 +172,11 @@ mldsa65_verify = ""              # 可选 REALITY pqv 公钥
 
 ```text
 mini-vless [-c <config.toml>]
+mini-vless import <vless://...|file|-> [--replace|-r|--overwrite] [--use|-u] [--name <name>] [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless list [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless use <index|name> [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless remove <index|name> [--nodes <nodes.toml>] [-c <config.toml>]
+mini-vless check [index|name|all] [--all|-a] [--timeout <secs>] [--target <ip:port>] [--nodes <nodes.toml>] [-c <config.toml>]
 mini-vless --from-uri <vless://...|file|-> [-o <config.toml|->] [--listen <addr:port>] [--udp-listen <addr:port>] [--workers <n>]
 mini-vless [-h] [-v]
 ```

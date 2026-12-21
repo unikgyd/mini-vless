@@ -34,36 +34,55 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawConfig {
+pub(crate) struct RawConfig {
     #[serde(default = "default_listen")]
-    listen: String,
+    pub(crate) listen: String,
     #[serde(default = "default_udp_listen")]
-    udp_listen: String,
+    pub(crate) udp_listen: String,
     #[serde(default)]
-    workers: usize,
-    server: String,
+    pub(crate) workers: usize,
+    pub(crate) server: String,
     #[serde(default = "default_port")]
-    port: u16,
-    uuid: String,
+    pub(crate) port: u16,
+    pub(crate) uuid: String,
     #[serde(default)]
-    sni: String,
-    public_key: String,
+    pub(crate) sni: String,
+    pub(crate) public_key: String,
     #[serde(default)]
-    short_id: String,
+    pub(crate) short_id: String,
     #[serde(default)]
-    mldsa65_verify: String,
+    pub(crate) mldsa65_verify: String,
     #[serde(default = "default_encryption")]
-    encryption: String,
+    pub(crate) encryption: String,
     #[serde(default = "default_fingerprint")]
-    fingerprint: String,
+    pub(crate) fingerprint: String,
     #[serde(default = "default_flow")]
-    flow: String,
+    pub(crate) flow: String,
     #[serde(default = "default_connect_timeout")]
-    connect_timeout_secs: u64,
+    pub(crate) connect_timeout_secs: u64,
     #[serde(default = "default_idle_timeout")]
-    idle_timeout_secs: u64,
+    pub(crate) idle_timeout_secs: u64,
     #[serde(default = "default_udp_timeout")]
-    udp_timeout_secs: u64,
+    pub(crate) udp_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedUriFields {
+    pub server: String,
+    pub port: u16,
+    pub uuid: String,
+    pub sni: String,
+    pub public_key: String,
+    pub short_id: String,
+    pub encryption: String,
+    pub fingerprint: String,
+    pub flow: String,
+    pub mldsa65_verify: String,
+    pub name: Option<String>,
+}
+
+pub(crate) fn parse_raw_config(s: &str) -> Result<RawConfig, String> {
+    toml::from_str(s).map_err(|e| format!("invalid TOML config: {e}"))
 }
 
 fn default_listen() -> String {
@@ -214,17 +233,25 @@ impl Config {
     }
 }
 
-fn decode_b64_flexible(s: &str) -> Result<Vec<u8>, String> {
-    let cleaned_owned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+pub(crate) fn decode_b64_flexible(s: &str) -> Result<Vec<u8>, String> {
+    let cleaned_owned: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && !is_zero_width(*c))
+        .collect();
     let cleaned = cleaned_owned.trim_end_matches('=');
-    let is_standard =
-        (cleaned.contains('+') || cleaned.contains('/')) && !cleaned.contains('-') && !cleaned.contains('_');
+    let is_standard = (cleaned.contains('+') || cleaned.contains('/'))
+        && !cleaned.contains('-')
+        && !cleaned.contains('_');
     let res = if is_standard {
         STANDARD_NO_PAD.decode(cleaned)
     } else {
         URL_SAFE_NO_PAD.decode(cleaned)
     };
     res.map_err(|e| format!("invalid base64 (len={} chars): {e}", cleaned.len()))
+}
+
+pub(crate) fn is_zero_width(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
 }
 
 pub fn parse_uuid(s: &str) -> Result<[u8; 16], String> {
@@ -382,7 +409,7 @@ fn decode_hex_exact<const N: usize>(s: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -400,7 +427,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn toml_escape(s: &str) -> String {
+pub(crate) fn toml_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -434,15 +461,19 @@ fn parse_host_port(s: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// Convert a `vless://...` URI into a validated TOML configuration string and parsed `Config`.
-pub fn toml_from_vless_uri(
-    uri: &str,
-    listen: &str,
-    udp_listen: &str,
-    workers: usize,
-) -> Result<(String, Config), String> {
-    let before_frag = uri.split('#').next().unwrap_or(uri);
-    let cleaned: String = before_frag.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+/// Parse a single `vless://...` URI into validated string fields (plus optional `#fragment` name).
+pub fn parse_vless_uri_fields(uri: &str) -> Result<ParsedUriFields, String> {
+    let (before_frag, raw_frag) = match uri.split_once('#') {
+        Some((b, f)) => {
+            let line = f.split(&['\r', '\n'][..]).next().unwrap_or(f);
+            (b, Some(line))
+        }
+        None => (uri, None),
+    };
+    let cleaned: String = before_frag
+        .chars()
+        .filter(|c| !c.is_whitespace() && !is_zero_width(*c))
+        .collect();
     let rest = if cleaned.len() >= 8 && cleaned[..8].eq_ignore_ascii_case("vless://") {
         &cleaned[8..]
     } else {
@@ -458,6 +489,7 @@ pub fn toml_from_vless_uri(
         .split_once('@')
         .ok_or_else(|| "missing '@' separating UUID and server:port".to_string())?;
     let uuid_str = percent_decode(uuid_raw).trim().to_string();
+    parse_uuid(&uuid_str)?;
     let (server, port) = parse_host_port(host_port)?;
 
     let mut security = String::new();
@@ -512,6 +544,8 @@ pub fn toml_from_vless_uri(
     if pbk.is_empty() {
         return Err("missing required query parameter 'pbk' (REALITY public key)".to_string());
     }
+    parse_public_key(&pbk)?;
+    parse_short_id(&sid)?;
     if sni.is_empty() {
         sni = server.clone();
     }
@@ -529,6 +563,41 @@ pub fn toml_from_vless_uri(
         }
     };
 
+    let name = raw_frag
+        .map(percent_decode)
+        .map(|s| {
+            s.chars()
+                .filter(|c| !is_zero_width(*c))
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    Ok(ParsedUriFields {
+        server,
+        port,
+        uuid: uuid_str,
+        sni,
+        public_key: pbk,
+        short_id: sid,
+        encryption,
+        fingerprint: "chrome140".to_string(),
+        flow: normalized_flow,
+        mldsa65_verify: pqv,
+        name,
+    })
+}
+
+/// Convert a `vless://...` URI into a validated TOML configuration string and parsed `Config`.
+pub fn toml_from_vless_uri(
+    uri: &str,
+    listen: &str,
+    udp_listen: &str,
+    workers: usize,
+) -> Result<(String, Config), String> {
+    let f = parse_vless_uri_fields(uri)?;
+
     let mut toml_str = format!(
         "listen = \"{}\"\n\
          udp_listen = \"{}\"\n\
@@ -540,22 +609,26 @@ pub fn toml_from_vless_uri(
          public_key = \"{}\"\n\
          short_id = \"{}\"\n\
          encryption = \"{}\"\n\
-         fingerprint = \"chrome140\"\n\
+         fingerprint = \"{}\"\n\
          flow = \"{}\"\n",
         toml_escape(listen),
         toml_escape(udp_listen),
         workers,
-        toml_escape(&server),
-        port,
-        toml_escape(&uuid_str),
-        toml_escape(&sni),
-        toml_escape(&pbk),
-        toml_escape(&sid),
-        toml_escape(&encryption),
-        toml_escape(&normalized_flow),
+        toml_escape(&f.server),
+        f.port,
+        toml_escape(&f.uuid),
+        toml_escape(&f.sni),
+        toml_escape(&f.public_key),
+        toml_escape(&f.short_id),
+        toml_escape(&f.encryption),
+        toml_escape(&f.fingerprint),
+        toml_escape(&f.flow),
     );
-    if !pqv.is_empty() {
-        toml_str.push_str(&format!("mldsa65_verify = \"{}\"\n", toml_escape(&pqv)));
+    if !f.mldsa65_verify.is_empty() {
+        toml_str.push_str(&format!(
+            "mldsa65_verify = \"{}\"\n",
+            toml_escape(&f.mldsa65_verify)
+        ));
     }
 
     let cfg = Config::from_toml_str(&toml_str)?;

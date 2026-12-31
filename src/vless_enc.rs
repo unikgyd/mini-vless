@@ -667,7 +667,11 @@ impl VlessEncStream {
         let peer_pad_len = u16::from_be_bytes([peer_pad_len_bytes[0], peer_pad_len_bytes[1]]) as usize;
 
         if client.xor_mode == 2 {
-            buf_reader.xor = Some(XorReadState::new(&united_key, Some(&ticket_plain[..16]), peer_pad_len));
+            let mut xor_read = XorReadState::new(&united_key, Some(&ticket_plain[..16]), peer_pad_len);
+            if !buf_reader.buf.is_empty() {
+                xor_read.transform(&mut buf_reader.buf);
+            }
+            buf_reader.xor = Some(xor_read);
         }
 
         let xor_write = if client.xor_mode == 2 {

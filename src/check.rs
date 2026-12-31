@@ -133,7 +133,11 @@ async fn probe_inner(
     let mut state = TrafficState::new(config.uuid);
     let mut write_once_uuid = if is_vision { Some(config.uuid) } else { None };
 
-    let host_hdr = target.ip().to_string();
+    let host_hdr = if target.ip().to_string() == "1.0.0.1" && target.port() == 80 {
+        "cp.cloudflare.com".to_string()
+    } else {
+        target.ip().to_string()
+    };
     let http_req = format!(
         "GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: mini-vless\r\nConnection: close\r\n\r\n"
     );

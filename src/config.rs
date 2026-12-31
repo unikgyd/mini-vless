@@ -181,20 +181,22 @@ impl Config {
         };
 
         let fp = raw.fingerprint.trim().to_ascii_lowercase();
-        if fp != "chrome140" && fp != "chrome" {
+        if !is_supported_fingerprint(&fp) {
             return Err(format!(
-                "unsupported fingerprint '{}': expected 'chrome140' or 'chrome'",
+                "unsupported fingerprint '{}': expected chrome/chrome140/edge/firefox/safari/ios/random/randomized",
                 raw.fingerprint
             ));
         }
 
-        let flow = raw.flow.trim().to_string();
-        if flow != "xtls-rprx-vision" && !flow.is_empty() {
-            return Err(format!(
-                "unsupported flow '{}': expected 'xtls-rprx-vision' or empty",
-                raw.flow
-            ));
-        }
+        let flow = match raw.flow.trim() {
+            "" => String::new(),
+            "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => "xtls-rprx-vision".to_string(),
+            other => {
+                return Err(format!(
+                    "unsupported flow '{other}': expected 'xtls-rprx-vision' or empty"
+                ));
+            }
+        };
 
         Ok(Config {
             listen,
@@ -248,6 +250,13 @@ pub(crate) fn decode_b64_flexible(s: &str) -> Result<Vec<u8>, String> {
         URL_SAFE_NO_PAD.decode(cleaned)
     };
     res.map_err(|e| format!("invalid base64 (len={} chars): {e}", cleaned.len()))
+}
+
+pub(crate) fn is_supported_fingerprint(fp: &str) -> bool {
+    matches!(
+        fp,
+        "chrome" | "chrome140" | "edge" | "firefox" | "safari" | "ios" | "random" | "randomized"
+    )
 }
 
 pub(crate) fn is_zero_width(c: char) -> bool {
@@ -500,6 +509,7 @@ pub fn parse_vless_uri_fields(uri: &str) -> Result<ParsedUriFields, String> {
     let mut sid = String::new();
     let mut flow = String::new();
     let mut pqv = String::new();
+    let mut fp = String::new();
 
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -517,6 +527,7 @@ pub fn parse_vless_uri_fields(uri: &str) -> Result<ParsedUriFields, String> {
             "sid" => sid = v,
             "flow" => flow = v,
             "pqv" => pqv = v,
+            "fp" => fp = v.to_ascii_lowercase(),
             _ => {}
         }
     }
@@ -574,6 +585,12 @@ pub fn parse_vless_uri_fields(uri: &str) -> Result<ParsedUriFields, String> {
         })
         .filter(|s| !s.is_empty());
 
+    let fingerprint = if is_supported_fingerprint(&fp) {
+        fp
+    } else {
+        "chrome140".to_string()
+    };
+
     Ok(ParsedUriFields {
         server,
         port,
@@ -582,7 +599,7 @@ pub fn parse_vless_uri_fields(uri: &str) -> Result<ParsedUriFields, String> {
         public_key: pbk,
         short_id: sid,
         encryption,
-        fingerprint: "chrome140".to_string(),
+        fingerprint,
         flow: normalized_flow,
         mldsa65_verify: pqv,
         name,

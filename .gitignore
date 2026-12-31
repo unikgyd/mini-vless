@@ -5,3 +5,5 @@
 *.swp
 *~
 openwrt_rust_vless_reality_vision.md
+/server/
+rust_reality_server.md

@@ -1,6 +1,6 @@
 use crate::config::Config;
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fips204::ml_dsa_65;
@@ -32,6 +32,7 @@ const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
 const HS_CERTIFICATE: u8 = 11;
 const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
+const HS_KEY_UPDATE: u8 = 24;
 
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_X25519_MLKEM768: u16 = 0x11ec;
@@ -75,25 +76,66 @@ impl CipherSuite {
 }
 
 #[derive(Clone)]
+enum AeadCipher {
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
+    ChaCha20(Box<ChaCha20Poly1305>),
+}
+
+#[derive(Clone)]
 struct TrafficKeys {
     suite: CipherSuite,
-    key: Vec<u8>,
+    app_secret: Vec<u8>,
+    cipher: AeadCipher,
     iv: [u8; 12],
     seq: u64,
 }
 
+fn build_aead_and_iv(suite: CipherSuite, secret: &[u8]) -> io::Result<(AeadCipher, [u8; 12])> {
+    let key = hkdf_expand_label(suite, secret, b"key", &[], suite.key_len())?;
+    let iv_vec = hkdf_expand_label(suite, secret, b"iv", &[], 12)?;
+    let mut iv = [0u8; 12];
+    iv.copy_from_slice(&iv_vec);
+    let cipher = match suite {
+        CipherSuite::Aes128GcmSha256 => {
+            AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).map_err(crypto_err)?))
+        }
+        CipherSuite::Aes256GcmSha384 => {
+            AeadCipher::Aes256(Box::new(Aes256Gcm::new_from_slice(&key).map_err(crypto_err)?))
+        }
+        CipherSuite::ChaCha20Poly1305Sha256 => AeadCipher::ChaCha20(Box::new(
+            ChaCha20Poly1305::new_from_slice(&key).map_err(crypto_err)?,
+        )),
+    };
+    Ok((cipher, iv))
+}
+
 impl TrafficKeys {
     fn from_secret(suite: CipherSuite, secret: &[u8]) -> io::Result<Self> {
-        let key = hkdf_expand_label(suite, secret, b"key", &[], suite.key_len())?;
-        let iv_vec = hkdf_expand_label(suite, secret, b"iv", &[], 12)?;
-        let mut iv = [0u8; 12];
-        iv.copy_from_slice(&iv_vec);
+        let (cipher, iv) = build_aead_and_iv(suite, secret)?;
         Ok(Self {
             suite,
-            key,
+            app_secret: secret.to_vec(),
+            cipher,
             iv,
             seq: 0,
         })
+    }
+
+    fn update_traffic_secret(&mut self) -> io::Result<()> {
+        let new_secret = hkdf_expand_label(
+            self.suite,
+            &self.app_secret,
+            b"traffic upd",
+            &[],
+            self.suite.hash_len(),
+        )?;
+        let (cipher, iv) = build_aead_and_iv(self.suite, &new_secret)?;
+        self.app_secret = new_secret;
+        self.cipher = cipher;
+        self.iv = iv;
+        self.seq = 0;
+        Ok(())
     }
 
     fn next_nonce(&mut self) -> io::Result<[u8; 12]> {
@@ -114,11 +156,7 @@ impl TrafficKeys {
 
     fn encrypt_record(&mut self, inner_type: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
         let nonce_bytes = self.next_nonce()?;
-        let mut plain = Vec::with_capacity(payload.len() + 1);
-        plain.extend_from_slice(payload);
-        plain.push(inner_type);
-
-        let ct_len = plain.len() + 16;
+        let ct_len = payload.len() + 1 + 16;
         let aad = [
             CONTENT_APPLICATION_DATA,
             0x03,
@@ -126,53 +164,50 @@ impl TrafficKeys {
             (ct_len >> 8) as u8,
             ct_len as u8,
         ];
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let p = Payload {
-            msg: &plain,
-            aad: &aad,
-        };
-
-        let ciphertext = match self.suite {
-            CipherSuite::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&self.key)
-                .map_err(crypto_err)?
-                .encrypt(nonce, p)
-                .map_err(crypto_err)?,
-            CipherSuite::Aes256GcmSha384 => Aes256Gcm::new_from_slice(&self.key)
-                .map_err(crypto_err)?
-                .encrypt(nonce, p)
-                .map_err(crypto_err)?,
-            CipherSuite::ChaCha20Poly1305Sha256 => ChaCha20Poly1305::new_from_slice(&self.key)
-                .map_err(crypto_err)?
-                .encrypt(nonce, p)
-                .map_err(crypto_err)?,
-        };
-
-        let mut record = Vec::with_capacity(TLS_RECORD_HEADER_LEN + ciphertext.len());
+        let mut record = Vec::with_capacity(TLS_RECORD_HEADER_LEN + ct_len);
         record.extend_from_slice(&aad);
-        record.extend_from_slice(&ciphertext);
+        record.extend_from_slice(payload);
+        record.push(inner_type);
+
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let tag = match &self.cipher {
+            AeadCipher::Aes128(c) => c
+                .encrypt_in_place_detached(nonce, &aad, &mut record[TLS_RECORD_HEADER_LEN..])
+                .map_err(crypto_err)?,
+            AeadCipher::Aes256(c) => c
+                .encrypt_in_place_detached(nonce, &aad, &mut record[TLS_RECORD_HEADER_LEN..])
+                .map_err(crypto_err)?,
+            AeadCipher::ChaCha20(c) => c
+                .encrypt_in_place_detached(nonce, &aad, &mut record[TLS_RECORD_HEADER_LEN..])
+                .map_err(crypto_err)?,
+        };
+        record.extend_from_slice(tag.as_slice());
         Ok(record)
     }
 
     fn decrypt_record(&mut self, header: &[u8; 5], ciphertext: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+        if ciphertext.len() < 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 ciphertext shorter than AEAD tag",
+            ));
+        }
         let nonce_bytes = self.next_nonce()?;
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let p = Payload {
-            msg: ciphertext,
-            aad: header,
-        };
+        let body_len = ciphertext.len() - 16;
+        let mut plain = Vec::with_capacity(body_len);
+        plain.extend_from_slice(&ciphertext[..body_len]);
+        let tag = Tag::from_slice(&ciphertext[body_len..]);
 
-        let mut plain = match self.suite {
-            CipherSuite::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&self.key)
-                .map_err(crypto_err)?
-                .decrypt(nonce, p)
+        match &self.cipher {
+            AeadCipher::Aes128(c) => c
+                .decrypt_in_place_detached(nonce, header, &mut plain, tag)
                 .map_err(crypto_err)?,
-            CipherSuite::Aes256GcmSha384 => Aes256Gcm::new_from_slice(&self.key)
-                .map_err(crypto_err)?
-                .decrypt(nonce, p)
+            AeadCipher::Aes256(c) => c
+                .decrypt_in_place_detached(nonce, header, &mut plain, tag)
                 .map_err(crypto_err)?,
-            CipherSuite::ChaCha20Poly1305Sha256 => ChaCha20Poly1305::new_from_slice(&self.key)
-                .map_err(crypto_err)?
-                .decrypt(nonce, p)
+            AeadCipher::ChaCha20(c) => c
+                .decrypt_in_place_detached(nonce, header, &mut plain, tag)
                 .map_err(crypto_err)?,
         };
 
@@ -180,7 +215,10 @@ impl TrafficKeys {
             plain.pop();
         }
         let inner_type = plain.pop().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "TLS 1.3 record missing inner content type")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 record missing inner content type",
+            )
         })?;
         Ok((inner_type, plain))
     }
@@ -309,8 +347,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 struct EphemeralKeys {
-    mlkem_dk: <MlKem768 as KemCore>::DecapsulationKey,
-    mlkem_x25519_priv: StaticSecret,
+    mlkem_dk: Option<<MlKem768 as KemCore>::DecapsulationKey>,
+    mlkem_x25519_priv: Option<StaticSecret>,
     standalone_x25519_priv: StaticSecret,
     auth_key: [u8; 32],
 }
@@ -608,12 +646,314 @@ fn build_chrome140_client_hello(
         record,
         ch_hs,
         EphemeralKeys {
-            mlkem_dk,
-            mlkem_x25519_priv,
+            mlkem_dk: Some(mlkem_dk),
+            mlkem_x25519_priv: Some(mlkem_x25519_priv),
             standalone_x25519_priv,
             auth_key,
         },
     ))
+}
+
+fn finalize_reality_client_hello(
+    config: &Config,
+    random: [u8; 32],
+    cipher_suites: &[u16],
+    exts: &[(u16, Vec<u8>)],
+    auth_key: [u8; 32],
+    timestamp_override: Option<u32>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut ext_bytes = Vec::with_capacity(1800);
+    for (id, body) in exts {
+        ext_bytes.extend_from_slice(&id.to_be_bytes());
+        ext_bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext_bytes.extend_from_slice(body);
+    }
+
+    let body_len = 2 + 32 + 1 + 32 + 2 + cipher_suites.len() * 2 + 2 + 2 + ext_bytes.len();
+    let mut ch_hs = Vec::with_capacity(4 + body_len);
+    ch_hs.push(HS_CLIENT_HELLO);
+    ch_hs.push(((body_len >> 16) & 0xff) as u8);
+    ch_hs.push(((body_len >> 8) & 0xff) as u8);
+    ch_hs.push((body_len & 0xff) as u8);
+
+    ch_hs.extend_from_slice(&0x0303u16.to_be_bytes());
+    ch_hs.extend_from_slice(&random);
+    ch_hs.push(32);
+    let session_id_offset = ch_hs.len();
+    debug_assert_eq!(session_id_offset, 39);
+    ch_hs.extend_from_slice(&[0u8; 32]);
+
+    ch_hs.extend_from_slice(&((cipher_suites.len() * 2) as u16).to_be_bytes());
+    for &cs in cipher_suites {
+        ch_hs.extend_from_slice(&cs.to_be_bytes());
+    }
+    ch_hs.extend_from_slice(&[0x01, 0x00]);
+    ch_hs.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
+    ch_hs.extend_from_slice(&ext_bytes);
+
+    let ts = match timestamp_override {
+        Some(t) => t,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+            .as_secs() as u32,
+    };
+    let mut plaintext = [0u8; 16];
+    plaintext[0] = 26;
+    plaintext[1] = 3;
+    plaintext[2] = 27;
+    plaintext[3] = 0;
+    plaintext[4..8].copy_from_slice(&ts.to_be_bytes());
+    plaintext[8..16].copy_from_slice(&config.short_id);
+
+    let aead = Aes256Gcm::new_from_slice(&auth_key).map_err(crypto_err)?;
+    let encrypted_sid = aead
+        .encrypt(
+            Nonce::from_slice(&random[20..32]),
+            Payload {
+                msg: &plaintext,
+                aad: &ch_hs,
+            },
+        )
+        .map_err(crypto_err)?;
+    debug_assert_eq!(encrypted_sid.len(), 32);
+    ch_hs[session_id_offset..session_id_offset + 32].copy_from_slice(&encrypted_sid);
+
+    let mut record = Vec::with_capacity(TLS_RECORD_HEADER_LEN + ch_hs.len());
+    record.push(CONTENT_HANDSHAKE);
+    record.extend_from_slice(&0x0301u16.to_be_bytes());
+    record.extend_from_slice(&(ch_hs.len() as u16).to_be_bytes());
+    record.extend_from_slice(&ch_hs);
+
+    Ok((record, ch_hs))
+}
+
+fn sni_ext_body(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let mut body = Vec::with_capacity(5 + sni_bytes.len());
+    body.extend_from_slice(&((3 + sni_bytes.len()) as u16).to_be_bytes());
+    body.push(0x00);
+    body.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    body.extend_from_slice(sni_bytes);
+    body
+}
+
+fn build_ech_grease_body(rng: &mut impl RngCore) -> Vec<u8> {
+    let payload_lens = [144usize, 176, 208, 240];
+    let payload_len = payload_lens[(rng.next_u32() as usize) % payload_lens.len()];
+    let mut body = Vec::with_capacity(1 + 4 + 1 + 2 + 32 + 2 + payload_len);
+    body.push(0x00);
+    body.extend_from_slice(&0x0001u16.to_be_bytes());
+    body.extend_from_slice(&0x0001u16.to_be_bytes());
+    body.push((rng.next_u32() & 0xff) as u8);
+    body.extend_from_slice(&32u16.to_be_bytes());
+    let mut enc = [0u8; 32];
+    rng.fill_bytes(&mut enc);
+    body.extend_from_slice(&enc);
+    body.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    let mut ech_payload = vec![0u8; payload_len];
+    rng.fill_bytes(&mut ech_payload);
+    body.extend_from_slice(&ech_payload);
+    body
+}
+
+fn build_firefox_client_hello(
+    config: &Config,
+    timestamp_override: Option<u32>,
+) -> io::Result<(Vec<u8>, Vec<u8>, EphemeralKeys)> {
+    let mut rng = rand::thread_rng();
+    let mut random = [0u8; 32];
+    rng.fill_bytes(&mut random);
+
+    let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut rng);
+    let mlkem_ek_bytes = mlkem_ek.as_bytes();
+    let mlkem_x25519_priv = StaticSecret::random_from_rng(&mut rng);
+    let mlkem_x25519_pub = PublicKey::from(&mlkem_x25519_priv);
+
+    let standalone_x25519_priv = StaticSecret::random_from_rng(&mut rng);
+    let standalone_x25519_pub = PublicKey::from(&standalone_x25519_priv);
+
+    let shared_secret = standalone_x25519_priv.diffie_hellman(&PublicKey::from(config.public_key));
+    let hk = Hkdf::<Sha256>::new(Some(&random[0..20]), shared_secret.as_bytes());
+    let mut auth_key = [0u8; 32];
+    hk.expand(b"REALITY", &mut auth_key).map_err(crypto_err)?;
+
+    // Firefox 135+ fixed extension order (no GREASE)
+    let mut exts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(16);
+    push_ext(&mut exts, 0x0000, sni_ext_body(&config.sni));
+    push_ext(&mut exts, 0x0017, Vec::new()); // extended_master_secret
+    push_ext(&mut exts, 0xff01, vec![0x00]); // renegotiation_info
+    // supported_groups: X25519MLKEM768, X25519, P256, P384, P521
+    push_ext(
+        &mut exts,
+        0x000a,
+        vec![0x00, 0x0a, 0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19],
+    );
+    push_ext(&mut exts, 0x000b, vec![0x01, 0x00]); // ec_point_formats
+    push_ext(
+        &mut exts,
+        0x0010,
+        vec![0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'],
+    );
+    push_ext(&mut exts, 0x0005, vec![0x01, 0x00, 0x00, 0x00, 0x00]); // status_request
+    // delegated_credentials (0x0022)
+    push_ext(
+        &mut exts,
+        0x0022,
+        vec![0x00, 0x08, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x02, 0x01],
+    );
+    // key_share: X25519MLKEM768 + X25519
+    {
+        let mut shares = Vec::with_capacity(4 + 1216 + 4 + 32);
+        shares.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+        shares.extend_from_slice(&(1184u16 + 32u16).to_be_bytes());
+        shares.extend_from_slice(mlkem_ek_bytes.as_slice());
+        shares.extend_from_slice(mlkem_x25519_pub.as_bytes());
+        shares.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        shares.extend_from_slice(&32u16.to_be_bytes());
+        shares.extend_from_slice(standalone_x25519_pub.as_bytes());
+        let mut body = Vec::with_capacity(2 + shares.len());
+        body.extend_from_slice(&(shares.len() as u16).to_be_bytes());
+        body.extend_from_slice(&shares);
+        push_ext(&mut exts, 0x0033, body);
+    }
+    push_ext(&mut exts, 0x002b, vec![0x04, 0x03, 0x04, 0x03, 0x03]); // supported_versions
+    push_ext(
+        &mut exts,
+        0x000d,
+        vec![
+            0x00, 0x16, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06,
+            0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x02, 0x03, 0x02, 0x01,
+        ],
+    );
+    push_ext(&mut exts, 0x002d, vec![0x01, 0x01]); // psk_key_exchange_modes
+    push_ext(&mut exts, 0x001c, vec![0x40, 0x01]); // record_size_limit: 16385
+    push_ext(&mut exts, 0x001b, vec![0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03]); // compress_certificate
+    push_ext(&mut exts, 0xfe0d, build_ech_grease_body(&mut rng));
+
+    let cipher_suites: [u16; 17] = [
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+        0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+    let (record, ch_hs) =
+        finalize_reality_client_hello(config, random, &cipher_suites, &exts, auth_key, timestamp_override)?;
+    Ok((
+        record,
+        ch_hs,
+        EphemeralKeys {
+            mlkem_dk: Some(mlkem_dk),
+            mlkem_x25519_priv: Some(mlkem_x25519_priv),
+            standalone_x25519_priv,
+            auth_key,
+        },
+    ))
+}
+
+fn build_safari_client_hello(
+    config: &Config,
+    timestamp_override: Option<u32>,
+) -> io::Result<(Vec<u8>, Vec<u8>, EphemeralKeys)> {
+    let mut rng = rand::thread_rng();
+    let grease = pick_distinct_grease(&mut rng);
+    let mut random = [0u8; 32];
+    rng.fill_bytes(&mut random);
+
+    let standalone_x25519_priv = StaticSecret::random_from_rng(&mut rng);
+    let standalone_x25519_pub = PublicKey::from(&standalone_x25519_priv);
+
+    let shared_secret = standalone_x25519_priv.diffie_hellman(&PublicKey::from(config.public_key));
+    let hk = Hkdf::<Sha256>::new(Some(&random[0..20]), shared_secret.as_bytes());
+    let mut auth_key = [0u8; 32];
+    hk.expand(b"REALITY", &mut auth_key).map_err(crypto_err)?;
+
+    // Safari 18 / iOS profile (GREASE, X25519 + P256/P384/P521, zlib compress_certificate, no ECH/ALPS)
+    let mut exts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(14);
+    push_ext(&mut exts, grease[1], Vec::new());
+    push_ext(&mut exts, 0x0000, sni_ext_body(&config.sni));
+    push_ext(&mut exts, 0x0017, Vec::new());
+    push_ext(&mut exts, 0xff01, vec![0x00]);
+    {
+        let groups = [grease[3], GROUP_X25519, 0x0017, 0x0018, 0x0019];
+        let mut body = Vec::with_capacity(2 + groups.len() * 2);
+        body.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            body.extend_from_slice(&g.to_be_bytes());
+        }
+        push_ext(&mut exts, 0x000a, body);
+    }
+    push_ext(&mut exts, 0x000b, vec![0x01, 0x00]);
+    push_ext(
+        &mut exts,
+        0x0010,
+        vec![0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'],
+    );
+    push_ext(&mut exts, 0x0005, vec![0x01, 0x00, 0x00, 0x00, 0x00]);
+    push_ext(
+        &mut exts,
+        0x000d,
+        vec![
+            0x00, 0x16, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x02, 0x03, 0x08, 0x05,
+            0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, 0x02, 0x01,
+        ],
+    );
+    push_ext(&mut exts, 0x0012, Vec::new());
+    {
+        let mut shares = Vec::with_capacity(5 + 36);
+        shares.extend_from_slice(&grease[3].to_be_bytes());
+        shares.extend_from_slice(&1u16.to_be_bytes());
+        shares.push(0x00);
+        shares.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        shares.extend_from_slice(&32u16.to_be_bytes());
+        shares.extend_from_slice(standalone_x25519_pub.as_bytes());
+        let mut body = Vec::with_capacity(2 + shares.len());
+        body.extend_from_slice(&(shares.len() as u16).to_be_bytes());
+        body.extend_from_slice(&shares);
+        push_ext(&mut exts, 0x0033, body);
+    }
+    push_ext(&mut exts, 0x002d, vec![0x01, 0x01]);
+    {
+        let mut body = Vec::with_capacity(7);
+        body.push(6);
+        body.extend_from_slice(&grease[4].to_be_bytes());
+        body.extend_from_slice(&0x0304u16.to_be_bytes());
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
+        push_ext(&mut exts, 0x002b, body);
+    }
+    push_ext(&mut exts, 0x001b, vec![0x02, 0x00, 0x01]); // zlib only
+    push_ext(&mut exts, grease[2], vec![0x00]);
+
+    let cipher_suites: [u16; 16] = [
+        grease[0], 0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
+        0xc009, 0xc014, 0xc013, 0x009d, 0x009c,
+    ];
+    let (record, ch_hs) =
+        finalize_reality_client_hello(config, random, &cipher_suites, &exts, auth_key, timestamp_override)?;
+    Ok((
+        record,
+        ch_hs,
+        EphemeralKeys {
+            mlkem_dk: None,
+            mlkem_x25519_priv: None,
+            standalone_x25519_priv,
+            auth_key,
+        },
+    ))
+}
+
+fn build_client_hello(
+    config: &Config,
+    timestamp_override: Option<u32>,
+) -> io::Result<(Vec<u8>, Vec<u8>, EphemeralKeys)> {
+    match config.fingerprint.as_str() {
+        "firefox" => build_firefox_client_hello(config, timestamp_override),
+        "safari" | "ios" => build_safari_client_hello(config, timestamp_override),
+        "random" | "randomized" => match rand::thread_rng().next_u32() % 3 {
+            0 => build_chrome140_client_hello(config, timestamp_override),
+            1 => build_firefox_client_hello(config, timestamp_override),
+            _ => build_safari_client_hello(config, timestamp_override),
+        },
+        _ => build_chrome140_client_hello(config, timestamp_override),
+    }
 }
 
 async fn read_tls_record_from(
@@ -1254,7 +1594,10 @@ impl RealityReader {
                             }
                         }
                         CONTENT_HANDSHAKE => {
-                            // Ignore post-handshake messages like NewSessionTicket
+                            // Handle TLS 1.3 KeyUpdate (post-handshake)
+                            if plain.len() >= 5 && plain[0] == HS_KEY_UPDATE {
+                                self.server_keys.update_traffic_secret()?;
+                            }
                             continue;
                         }
                         CONTENT_ALERT => {
@@ -1325,7 +1668,7 @@ pub async fn connect_reality(config: &Config) -> io::Result<RealityStream> {
     let mut stream = TcpStream::connect((config.server.as_str(), config.port)).await?;
     let _ = stream.set_nodelay(true);
 
-    let (client_hello_record, ch_hs, keys) = build_chrome140_client_hello(config, None)?;
+    let (client_hello_record, ch_hs, keys) = build_client_hello(config, None)?;
     stream.write_all(&client_hello_record).await?;
     stream.flush().await?;
 
@@ -1339,6 +1682,14 @@ pub async fn connect_reality(config: &Config) -> io::Result<RealityStream> {
     // Derive shared secret from negotiated key_share
     let shared_secret: Vec<u8> = match sh.key_share_group {
         GROUP_X25519_MLKEM768 => {
+            let (Some(mlkem_dk), Some(mlkem_x25519_priv)) =
+                (keys.mlkem_dk.as_ref(), keys.mlkem_x25519_priv.as_ref())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "server negotiated X25519MLKEM768 but client fingerprint did not offer it",
+                ));
+            };
             if sh.key_share_data.len() != 1088 + 32 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1350,12 +1701,10 @@ pub async fn connect_reality(config: &Config) -> io::Result<RealityStream> {
             }
             let ct = Ciphertext::<MlKem768>::try_from(&sh.key_share_data[..1088])
                 .map_err(|e| crypto_err(e))?;
-            let mlkem_ss = keys.mlkem_dk.decapsulate(&ct).map_err(|e| crypto_err(e))?;
+            let mlkem_ss = mlkem_dk.decapsulate(&ct).map_err(|e| crypto_err(e))?;
             let mut peer_pub = [0u8; 32];
             peer_pub.copy_from_slice(&sh.key_share_data[1088..1120]);
-            let x25519_ss = keys
-                .mlkem_x25519_priv
-                .diffie_hellman(&PublicKey::from(peer_pub));
+            let x25519_ss = mlkem_x25519_priv.diffie_hellman(&PublicKey::from(peer_pub));
             let mut combined = Vec::with_capacity(64);
             combined.extend_from_slice(mlkem_ss.as_slice());
             combined.extend_from_slice(x25519_ss.as_bytes());
@@ -1687,5 +2036,86 @@ mod tests {
         let last_idx = cert.len() - 1;
         cert[last_idx] ^= 0xff;
         assert!(verify_reality_cert(&auth_key, &cert, b"", b"", None).is_err());
+    }
+
+    #[test]
+    fn firefox_safari_random_client_hello_auth_roundtrip() {
+        let server_priv = StaticSecret::from([9u8; 32]);
+        let server_pub = PublicKey::from(&server_priv);
+        for fp in ["firefox", "safari", "ios", "random"] {
+            let cfg = Config {
+                listen: "127.0.0.1:10800".parse().unwrap(),
+                udp_listen: None,
+                workers: 1,
+                server: "127.0.0.1".to_string(),
+                port: 443,
+                uuid: [0x22; 16],
+                sni: "www.example.com".to_string(),
+                public_key: server_pub.to_bytes(),
+                short_id: [0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0],
+                mldsa65_verify: None,
+                vless_enc: None,
+                fingerprint: fp.to_string(),
+                flow: "xtls-rprx-vision".to_string(),
+                connect_timeout_secs: 10,
+                idle_timeout_secs: 300,
+                udp_timeout_secs: 60,
+            };
+            let (_rec, mut ch_hs, keys) = build_client_hello(&cfg, Some(1760000123)).unwrap();
+            if fp == "safari" || fp == "ios" {
+                assert!(keys.mlkem_dk.is_none());
+            } else if fp == "firefox" {
+                assert!(keys.mlkem_dk.is_some());
+            }
+            // Locate standalone X25519 share
+            let mut pos = 39 + 32;
+            let cs_len = u16::from_be_bytes([ch_hs[pos], ch_hs[pos + 1]]) as usize;
+            pos += 2 + cs_len;
+            let comp_len = ch_hs[pos] as usize;
+            pos += 1 + comp_len;
+            let ext_len = u16::from_be_bytes([ch_hs[pos], ch_hs[pos + 1]]) as usize;
+            pos += 2;
+            let ext_end = pos + ext_len;
+            let mut x25519_pub = [0u8; 32];
+            while pos + 4 <= ext_end {
+                let id = u16::from_be_bytes([ch_hs[pos], ch_hs[pos + 1]]);
+                let len = u16::from_be_bytes([ch_hs[pos + 2], ch_hs[pos + 3]]) as usize;
+                if id == 0x0033 {
+                    let ks = &ch_hs[pos + 4..pos + 4 + len];
+                    let list_len = u16::from_be_bytes([ks[0], ks[1]]) as usize;
+                    let mut kp = 2;
+                    while kp + 4 <= 2 + list_len {
+                        let g = u16::from_be_bytes([ks[kp], ks[kp + 1]]);
+                        let kl = u16::from_be_bytes([ks[kp + 2], ks[kp + 3]]) as usize;
+                        if g == GROUP_X25519 && kl == 32 {
+                            x25519_pub.copy_from_slice(&ks[kp + 4..kp + 4 + 32]);
+                        }
+                        kp += 4 + kl;
+                    }
+                }
+                pos += 4 + len;
+            }
+            let mut random = [0u8; 32];
+            random.copy_from_slice(&ch_hs[6..38]);
+            let mut sid = [0u8; 32];
+            sid.copy_from_slice(&ch_hs[39..71]);
+            ch_hs[39..71].fill(0);
+            let shared = server_priv.diffie_hellman(&PublicKey::from(x25519_pub));
+            let hk = Hkdf::<Sha256>::new(Some(&random[0..20]), shared.as_bytes());
+            let mut auth_key = [0u8; 32];
+            hk.expand(b"REALITY", &mut auth_key).unwrap();
+            let plain = Aes256Gcm::new_from_slice(&auth_key)
+                .unwrap()
+                .decrypt(
+                    Nonce::from_slice(&random[20..32]),
+                    Payload {
+                        msg: &sid,
+                        aad: &ch_hs,
+                    },
+                )
+                .unwrap();
+            assert_eq!(u32::from_be_bytes(plain[4..8].try_into().unwrap()), 1760000123);
+            assert_eq!(&plain[8..16], &cfg.short_id);
+        }
     }
 }
